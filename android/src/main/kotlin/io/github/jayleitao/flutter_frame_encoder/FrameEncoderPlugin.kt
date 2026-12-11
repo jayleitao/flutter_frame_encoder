@@ -166,7 +166,7 @@ class FrameEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val reader = readerSession(call) ?: return result.error("args", "unknown reader", null)
         val seconds = call.argument<Double>("seconds")
           ?: return result.error("args", "missing seconds", null)
-        runReader(reader, result, "frameAt") { readFrame(reader, seconds) }
+        runReader(reader, result, "unsupported_codec") { readFrame(reader, seconds) }
       }
       "framesBetween" -> {
         val reader = readerSession(call) ?: return result.error("args", "unknown reader", null)
@@ -176,7 +176,7 @@ class FrameEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (start == null || end == null || fps == null || fps <= 0) {
           return result.error("args", "missing or invalid arguments", null)
         }
-        runReader(reader, result, "framesBetween") {
+        runReader(reader, result, "unsupported_codec") {
           val frames = mutableListOf<ByteArray>()
           var t = start
           while (t < end) {
