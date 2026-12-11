@@ -27,8 +27,8 @@ class FrameReader {
   FrameReader._(
     this._id,
     this.durationSeconds,
-    this.nativeWidth,
-    this.nativeHeight,
+    this.width,
+    this.height,
     this.rotationDegrees,
     this._width,
     this._height,
@@ -51,16 +51,16 @@ class FrameReader {
   final double durationSeconds;
 
   /// The clip's native width in pixels (post-rotation), for information.
-  final int nativeWidth;
+  final int width;
 
   /// The clip's native height in pixels (post-rotation), for information.
-  final int nativeHeight;
+  final int height;
 
   /// Rotation metadata on the clip's video track: 0, 90, 180 or 270.
   final int rotationDegrees;
 
   /// The width every frame from this reader is decoded at: the value
-  /// requested in [open], not [nativeWidth]. The platform side always
+  /// requested in [open], not [width]. The platform side always
   /// renders frames at exactly this size (letterboxed), so decode calls must
   /// use it, not the clip's own dimensions.
   final int _width;
