@@ -1,3 +1,7 @@
+## Unreleased
+
+- Added `FrameReader` (`frame_reader.dart`): open a local video file and read decoded frames as `ui.Image`, one at a time (`frameAt`) or batched (`framesBetween`), with duration/dimension/rotation metadata read at `open`. Backed by `AVAssetImageGenerator` on iOS and `MediaMetadataRetriever` on Android. iOS/Android only, same as `FrameEncoder`. Every frame is returned at exactly the requested `width`×`height`, letterboxed rather than stretched or cropped when the clip's aspect ratio differs.
+
 ## 0.1.0
 
 - First version: RGBA frames and ui.Image to H.264 MP4 on iOS (AVAssetWriter) and Android (MediaCodec), optional AAC soundtrack.
