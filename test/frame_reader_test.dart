@@ -41,8 +41,8 @@ void main() {
         width: 100, height: 50);
 
     expect(reader.durationSeconds, 12.5);
-    expect(reader.nativeWidth, 640);
-    expect(reader.nativeHeight, 480);
+    expect(reader.width, 640);
+    expect(reader.height, 480);
     expect(reader.rotationDegrees, 90);
     expect(calls.single.method, 'open');
   });
