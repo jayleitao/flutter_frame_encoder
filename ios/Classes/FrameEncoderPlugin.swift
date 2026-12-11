@@ -90,8 +90,8 @@ public class FrameEncoderPlugin: NSObject, FlutterPlugin {
         result([
           "id": id,
           "durationSeconds": reader.durationSeconds,
-          "width": reader.nativeWidth,
-          "height": reader.nativeHeight,
+          "width": reader.width,
+          "height": reader.height,
           "rotationDegrees": reader.rotationDegrees,
         ])
       } catch {
@@ -308,8 +308,8 @@ final class FrameReaderSession {
   private let renderHeight: Int
 
   let durationSeconds: Double
-  let nativeWidth: Int
-  let nativeHeight: Int
+  let width: Int
+  let height: Int
   let rotationDegrees: Int
 
   init(path: String, width: Int, height: Int) throws {
@@ -318,8 +318,8 @@ final class FrameReaderSession {
       throw FrameReaderError.fileMissing
     }
     let naturalSize = track.naturalSize
-    nativeWidth = Int(naturalSize.width)
-    nativeHeight = Int(naturalSize.height)
+    self.width = Int(naturalSize.width)
+    self.height = Int(naturalSize.height)
     rotationDegrees = FrameReaderSession.rotationDegrees(for: track.preferredTransform)
     durationSeconds = CMTimeGetSeconds(asset.duration)
     renderWidth = width
