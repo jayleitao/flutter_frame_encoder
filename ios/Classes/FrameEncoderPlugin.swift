@@ -4,6 +4,7 @@ import Flutter
 
 public class FrameEncoderPlugin: NSObject, FlutterPlugin {
   private var sessions: [Int: EncoderSession] = [:]
+  private var imageGenerators: [Int: FrameReaderSession] = [:]
   private var nextId = 1
   private let lock = NSLock()
 
@@ -74,6 +75,58 @@ public class FrameEncoderPlugin: NSObject, FlutterPlugin {
       remove(id)
       session.cancel()
       result(nil)
+    case "open":
+      guard let path = args["path"] as? String,
+        let width = args["width"] as? Int,
+        let height = args["height"] as? Int
+      else { return result(badArgs()) }
+      do {
+        let reader = try FrameReaderSession(path: path, width: width, height: height)
+        lock.lock()
+        let id = nextId
+        nextId += 1
+        imageGenerators[id] = reader
+        lock.unlock()
+        result([
+          "id": id,
+          "durationSeconds": reader.durationSeconds,
+          "width": reader.width,
+          "height": reader.height,
+          "rotationDegrees": reader.rotationDegrees,
+        ])
+      } catch {
+        result(readerError(error))
+      }
+    case "frameAt":
+      guard let reader = imageGenerator(args),
+        let seconds = args["seconds"] as? Double
+      else { return result(badArgs()) }
+      reader.queue.async {
+        do {
+          let data = try reader.frame(at: seconds)
+          DispatchQueue.main.async { result(FlutterStandardTypedData(bytes: data)) }
+        } catch {
+          DispatchQueue.main.async { result(self.readerError(error)) }
+        }
+      }
+    case "framesBetween":
+      guard let reader = imageGenerator(args),
+        let start = args["start"] as? Double,
+        let end = args["end"] as? Double,
+        let fps = args["fps"] as? Int
+      else { return result(badArgs()) }
+      reader.queue.async {
+        do {
+          let frames = try reader.frames(start: start, end: end, fps: fps)
+          DispatchQueue.main.async { result(frames.map { FlutterStandardTypedData(bytes: $0) }) }
+        } catch {
+          DispatchQueue.main.async { result(self.readerError(error)) }
+        }
+      }
+    case "closeReader":
+      guard let id = args["id"] as? Int else { return result(nil) }
+      removeImageGenerator(id)
+      result(nil)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -92,8 +145,32 @@ public class FrameEncoderPlugin: NSObject, FlutterPlugin {
     lock.unlock()
   }
 
+  private func imageGenerator(_ args: [String: Any]) -> FrameReaderSession? {
+    guard let id = args["id"] as? Int else { return nil }
+    lock.lock()
+    defer { lock.unlock() }
+    return imageGenerators[id]
+  }
+
+  private func removeImageGenerator(_ id: Int) {
+    lock.lock()
+    imageGenerators.removeValue(forKey: id)
+    lock.unlock()
+  }
+
   private func badArgs() -> FlutterError {
     FlutterError(code: "args", message: "missing or invalid arguments", details: nil)
+  }
+
+  private func readerError(_ error: Error) -> FlutterError {
+    switch error {
+    case FrameReaderError.fileMissing:
+      return FlutterError(code: "file_missing", message: "\(error)", details: nil)
+    case FrameReaderError.unsupportedCodec(let message):
+      return FlutterError(code: "unsupported_codec", message: message, details: nil)
+    default:
+      return FlutterError(code: "unsupported_codec", message: "\(error)", details: nil)
+    }
   }
 }
 
@@ -210,6 +287,122 @@ final class EncoderSession {
       self.writer.cancelWriting()
       try? FileManager.default.removeItem(at: self.url)
     }
+  }
+}
+
+enum FrameReaderError: Error {
+  case fileMissing
+  case unsupportedCodec(String)
+}
+
+/// One `AVAssetImageGenerator` reading frames from a local video file.
+///
+/// Every frame is rendered letterboxed into an exact `width` x `height`
+/// RGBA buffer (not just fit-within-scaled), so the byte count always
+/// matches what the Dart-side decode call expects regardless of how the
+/// requested box's aspect ratio compares to the clip's own.
+final class FrameReaderSession {
+  let queue = DispatchQueue(label: "flutter_frame_encoder.reader")
+  private let generator: AVAssetImageGenerator
+  private let renderWidth: Int
+  private let renderHeight: Int
+
+  let durationSeconds: Double
+  let width: Int
+  let height: Int
+  let rotationDegrees: Int
+
+  init(path: String, width: Int, height: Int) throws {
+    let asset = AVAsset(url: URL(fileURLWithPath: path))
+    guard let track = asset.tracks(withMediaType: .video).first else {
+      throw FrameReaderError.fileMissing
+    }
+    let naturalSize = track.naturalSize
+    self.width = Int(naturalSize.width)
+    self.height = Int(naturalSize.height)
+    rotationDegrees = FrameReaderSession.rotationDegrees(for: track.preferredTransform)
+    durationSeconds = CMTimeGetSeconds(asset.duration)
+    renderWidth = width
+    renderHeight = height
+
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.requestedTimeToleranceBefore = .zero
+    generator.requestedTimeToleranceAfter = .zero
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: width, height: height)
+    self.generator = generator
+  }
+
+  /// Runs on [queue].
+  func frame(at seconds: Double) throws -> Data {
+    let cgImage = try copyFrame(at: seconds)
+    return try Self.render(cgImage, width: renderWidth, height: renderHeight)
+  }
+
+  /// Runs on [queue]. Samples `start + k/fps` while `< end` (half-open).
+  func frames(start: Double, end: Double, fps: Int) throws -> [Data] {
+    guard fps > 0 else { throw FrameReaderError.unsupportedCodec("fps must be positive") }
+    var frames: [Data] = []
+    let step = 1.0 / Double(fps)
+    var k = 0
+    var time = start
+    while time < end {
+      let cgImage = try copyFrame(at: time)
+      frames.append(try Self.render(cgImage, width: renderWidth, height: renderHeight))
+      k += 1
+      time = start + Double(k) * step
+    }
+    return frames
+  }
+
+  private func copyFrame(at seconds: Double) throws -> CGImage {
+    do {
+      return try generator.copyCGImage(
+        at: CMTime(seconds: seconds, preferredTimescale: 600), actualTime: nil)
+    } catch {
+      throw FrameReaderError.unsupportedCodec("\(error)")
+    }
+  }
+
+  private static func rotationDegrees(for transform: CGAffineTransform) -> Int {
+    let degrees = Int(atan2(transform.b, transform.a) * 180 / .pi)
+    switch degrees {
+    case 90, -270: return 90
+    case 180, -180: return 180
+    case 270, -90: return 270
+    default: return 0
+    }
+  }
+
+  /// Renders [image] letterboxed (aspect-fit, centered, black padding) into
+  /// an exact [width] x [height] RGBA buffer.
+  private static func render(_ image: CGImage, width: Int, height: Int) throws -> Data {
+    let bytesPerRow = width * 4
+    let byteCount = bytesPerRow * height
+    let buffer = UnsafeMutableRawPointer.allocate(
+      byteCount: byteCount, alignment: MemoryLayout<UInt8>.alignment)
+    defer { buffer.deallocate() }
+    buffer.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+      let context = CGContext(
+        data: buffer, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: bytesPerRow, space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else {
+      throw FrameReaderError.unsupportedCodec("could not create render context")
+    }
+
+    let imageWidth = CGFloat(image.width)
+    let imageHeight = CGFloat(image.height)
+    let scale = min(CGFloat(width) / imageWidth, CGFloat(height) / imageHeight)
+    let drawWidth = imageWidth * scale
+    let drawHeight = imageHeight * scale
+    let originX = (CGFloat(width) - drawWidth) / 2
+    let originY = (CGFloat(height) - drawHeight) / 2
+    context.draw(image, in: CGRect(x: originX, y: originY, width: drawWidth, height: drawHeight))
+
+    return Data(bytes: buffer, count: byteCount)
   }
 }
 
