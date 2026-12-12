@@ -33,6 +33,30 @@ final path = await encoder.finish(audioPath: '${dir.path}/music.m4a');
 
 Call `cancel()` to stop and delete the partial file.
 
+## Read frames from a video
+
+```dart
+import 'package:flutter_frame_encoder/frame_reader.dart';
+
+final reader = await FrameReader.open(
+  videoPath,
+  width: 1080,
+  height: 1920,
+);
+
+final frame = await reader.frameAt(1.5);
+final frames = await reader.framesBetween(0, 2, fps: 30);
+
+await reader.close();
+```
+
+Every frame comes back as exactly `width`×`height`: if the clip's aspect ratio
+differs from the requested box, the platform letterboxes (pads) the short
+axis after an aspect-preserving fit rather than stretching or cropping the
+image. On Android, frames are rotated upright to match the clip's recorded
+orientation before being handed back, the same as iOS does implicitly through
+`AVAssetImageGenerator`.
+
 ## Requirements
 
 | Platform | Minimum |
@@ -41,6 +65,7 @@ Call `cancel()` to stop and delete the partial file.
 | Android | API 23 (6.0) |
 
 Width and height must be even. Web and desktop are not supported yet.
+`FrameReader` is iOS/Android only, same as `FrameEncoder`.
 
 ## Benchmark app
 
