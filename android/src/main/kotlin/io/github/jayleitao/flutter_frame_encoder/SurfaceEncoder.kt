@@ -68,11 +68,23 @@ class SurfaceEncoder(
   }
 
   /** Returns the output path. */
-  fun finish(audioPath: String?): String {
+  fun finish(audioPath: String?, audioFadeOutUs: Long = 0): String {
     codec.signalEndOfInputStream()
     drain(endOfStream = true)
     release()
-    if (audioPath != null) AudioMuxer.mux(outputPath, audioPath, framesIn * 1_000_000L / fps)
+    if (audioPath == null) return outputPath
+    val durationUs = framesIn * 1_000_000L / fps
+    if (audioFadeOutUs <= 0) {
+      AudioMuxer.mux(outputPath, audioPath, durationUs)
+      return outputPath
+    }
+    val faded = File("$outputPath.fade.m4a")
+    try {
+      AudioFader.fade(audioPath, faded.path, durationUs, audioFadeOutUs)
+      AudioMuxer.mux(outputPath, faded.path, durationUs)
+    } finally {
+      faded.delete()
+    }
     return outputPath
   }
 
@@ -182,6 +194,176 @@ internal object AudioMuxer {
       info.set(0, size, extractor.sampleTime, extractor.sampleFlags)
       muxer.writeSampleData(track, buffer, info)
       extractor.advance()
+    }
+  }
+}
+
+/**
+ * Writes the first [durationUs] of an audio file to a new AAC .m4a whose
+ * volume falls linearly to silence over its last [fadeUs]: decoded to 16-bit
+ * PCM with MediaCodec, scaled, and encoded again.
+ */
+internal object AudioFader {
+  private const val TIMEOUT_US = 10_000L
+
+  fun fade(inputPath: String, outputPath: String, durationUs: Long, fadeUs: Long) {
+    val extractor = MediaExtractor().apply { setDataSource(inputPath) }
+    var decoder: MediaCodec? = null
+    var encoder: MediaCodec? = null
+    var muxer: MediaMuxer? = null
+    var muxerStarted = false
+    try {
+      val index = (0 until extractor.trackCount).firstOrNull {
+        extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+      } ?: error("no audio track in $inputPath")
+      extractor.selectTrack(index)
+      val inFormat = extractor.getTrackFormat(index)
+      var sampleRate = inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+      var channels = inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+      decoder = MediaCodec.createDecoderByType(inFormat.getString(MediaFormat.KEY_MIME)!!)
+      decoder.configure(inFormat, null, null, 0)
+      decoder.start()
+
+      val outFormat = MediaFormat.createAudioFormat(
+        MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels,
+      ).apply {
+        setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+      }
+      encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+      encoder.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+      encoder.start()
+      muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+      var muxTrack = -1
+
+      // Faded PCM waiting for the encoder: bytes and the time of their first sample.
+      val pending = ArrayDeque<Pair<ByteArray, Long>>()
+      val fadeStartUs = durationUs - fadeUs
+      val info = MediaCodec.BufferInfo()
+      var inputDone = false
+      var decoderDone = false
+      var encoderEosSent = false
+      var encoderDone = false
+
+      while (!encoderDone) {
+        if (!inputDone) {
+          val i = decoder.dequeueInputBuffer(TIMEOUT_US)
+          if (i >= 0) {
+            val buffer = decoder.getInputBuffer(i)!!
+            val size = extractor.readSampleData(buffer, 0)
+            val time = extractor.sampleTime
+            if (size < 0 || time >= durationUs) {
+              decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+              inputDone = true
+            } else {
+              decoder.queueInputBuffer(i, 0, size, time, 0)
+              extractor.advance()
+            }
+          }
+        }
+
+        if (!decoderDone) {
+          val o = decoder.dequeueOutputBuffer(info, TIMEOUT_US)
+          if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+            sampleRate = decoder.outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            channels = decoder.outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+          } else if (o >= 0) {
+            if (info.size > 0 && info.presentationTimeUs < durationUs) {
+              val out = decoder.getOutputBuffer(o)!!
+              out.position(info.offset)
+              out.limit(info.offset + info.size)
+              val bytes = ByteArray(info.size)
+              out.get(bytes)
+              applyFade(bytes, info.presentationTimeUs, sampleRate, channels, fadeStartUs, durationUs)
+              pending.addLast(bytes to info.presentationTimeUs)
+            }
+            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) decoderDone = true
+            decoder.releaseOutputBuffer(o, false)
+          }
+        }
+
+        while (pending.isNotEmpty()) {
+          val i = encoder.dequeueInputBuffer(0)
+          if (i < 0) break
+          val buffer = encoder.getInputBuffer(i)!!
+          val (bytes, time) = pending.removeFirst()
+          val n = minOf(bytes.size, buffer.capacity())
+          buffer.clear()
+          buffer.put(bytes, 0, n)
+          encoder.queueInputBuffer(i, 0, n, time, 0)
+          if (n < bytes.size) {
+            val frameBytes = 2 * channels
+            val rest = bytes.copyOfRange(n, bytes.size)
+            pending.addFirst(rest to time + (n / frameBytes) * 1_000_000L / sampleRate)
+          }
+        }
+        if (decoderDone && pending.isEmpty() && !encoderEosSent) {
+          val i = encoder.dequeueInputBuffer(TIMEOUT_US)
+          if (i >= 0) {
+            encoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            encoderEosSent = true
+          }
+        }
+
+        while (true) {
+          val o = encoder.dequeueOutputBuffer(info, if (encoderEosSent) TIMEOUT_US else 0)
+          if (o == MediaCodec.INFO_TRY_AGAIN_LATER) break
+          if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+            muxTrack = muxer.addTrack(encoder.outputFormat)
+            muxer.start()
+            muxerStarted = true
+            continue
+          }
+          if (o < 0) continue
+          val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+          if (info.size > 0 && !isConfig && muxerStarted) {
+            muxer.writeSampleData(muxTrack, encoder.getOutputBuffer(o)!!, info)
+          }
+          encoder.releaseOutputBuffer(o, false)
+          if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+            encoderDone = true
+            break
+          }
+        }
+      }
+    } finally {
+      try { decoder?.stop() } catch (_: Exception) {}
+      decoder?.release()
+      try { encoder?.stop() } catch (_: Exception) {}
+      encoder?.release()
+      try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
+      muxer?.release()
+      extractor.release()
+    }
+  }
+
+  /** Scales 16-bit little-endian PCM samples that fall inside the fade. */
+  internal fun applyFade(
+    pcm: ByteArray,
+    startUs: Long,
+    sampleRate: Int,
+    channels: Int,
+    fadeStartUs: Long,
+    endUs: Long,
+  ) {
+    val frameBytes = 2 * channels
+    val frames = pcm.size / frameBytes
+    val lastUs = startUs + frames * 1_000_000L / sampleRate
+    if (lastUs < fadeStartUs) return
+    val fadeUs = (endUs - fadeStartUs).coerceAtLeast(1)
+    for (f in 0 until frames) {
+      val t = startUs + f * 1_000_000L / sampleRate
+      if (t < fadeStartUs) continue
+      val gain = ((endUs - t).toDouble() / fadeUs).coerceIn(0.0, 1.0)
+      for (c in 0 until channels) {
+        val at = f * frameBytes + c * 2
+        val sample = (pcm[at].toInt() and 0xFF) or (pcm[at + 1].toInt() shl 8)
+        val scaled = (sample.toShort() * gain).toInt()
+        pcm[at] = (scaled and 0xFF).toByte()
+        pcm[at + 1] = ((scaled shr 8) and 0xFF).toByte()
+      }
     }
   }
 }
