@@ -28,7 +28,10 @@ await encoder.addImage(image);
 // A still shown for one second:
 await encoder.addImage(titleCard, repeat: 30);
 
-final path = await encoder.finish(audioPath: '${dir.path}/music.m4a');
+final path = await encoder.finish(
+  audioPath: '${dir.path}/music.m4a',
+  audioFadeOut: const Duration(seconds: 2), // optional
+);
 ```
 
 Call `cancel()` to stop and delete the partial file.

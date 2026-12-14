@@ -34,7 +34,24 @@ void main() {
     expect(path, '/tmp/out.mp4');
     expect(calls.map((c) => c.method),
         ['start', 'addFrame', 'addFrame', 'finish']);
-    expect(calls.last.arguments, {'id': 7, 'audioPath': '/tmp/a.m4a'});
+    expect(calls.last.arguments,
+        {'id': 7, 'audioPath': '/tmp/a.m4a', 'audioFadeOutMs': 0});
+  });
+
+  test('passes the audio fade-out and rejects a negative one', () async {
+    final encoder = await FrameEncoder.start(
+        width: 4, height: 2, fps: 10, outputPath: '/tmp/out.mp4');
+    await encoder.addFrame(Uint8List(32));
+    expect(
+        () => encoder.finish(
+            audioPath: '/tmp/a.m4a',
+            audioFadeOut: const Duration(seconds: -1)),
+        throwsArgumentError);
+    await encoder.finish(
+        audioPath: '/tmp/a.m4a',
+        audioFadeOut: const Duration(milliseconds: 1500));
+    expect(calls.last.arguments,
+        {'id': 7, 'audioPath': '/tmp/a.m4a', 'audioFadeOutMs': 1500});
   });
 
   test('rejects odd sizes and wrong frame length', () async {

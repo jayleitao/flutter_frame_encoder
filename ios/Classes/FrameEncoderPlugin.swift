@@ -59,7 +59,8 @@ public class FrameEncoderPlugin: NSObject, FlutterPlugin {
       }
       remove(id)
       let audio = (args["audioPath"] as? String).map { URL(fileURLWithPath: $0) }
-      session.finish(audioURL: audio) { outcome in
+      let fadeMs = args["audioFadeOutMs"] as? Int ?? 0
+      session.finish(audioURL: audio, audioFadeOut: Double(fadeMs) / 1000) { outcome in
         DispatchQueue.main.async {
           switch outcome {
           case .success(let url): result(url.path)
@@ -266,7 +267,10 @@ final class EncoderSession {
     }
   }
 
-  func finish(audioURL: URL?, completion: @escaping (Result<URL, Error>) -> Void) {
+  func finish(
+    audioURL: URL?, audioFadeOut: Double = 0,
+    completion: @escaping (Result<URL, Error>) -> Void
+  ) {
     queue.async {
       self.input.markAsFinished()
       self.writer.endSession(atSourceTime: CMTime(value: self.frameIndex, timescale: self.fps))
@@ -277,7 +281,20 @@ final class EncoderSession {
           return
         }
         guard let audioURL = audioURL else { return completion(.success(self.url)) }
-        AudioMuxer.mux(video: self.url, audio: audioURL, completion: completion)
+        guard audioFadeOut > 0 else {
+          return AudioMuxer.mux(video: self.url, audio: audioURL, completion: completion)
+        }
+        let length = CMTime(value: self.frameIndex, timescale: self.fps)
+        AudioFader.fade(audio: audioURL, length: length, fadeOut: audioFadeOut) { faded in
+          switch faded {
+          case .failure(let error): completion(.failure(error))
+          case .success(let fadedURL):
+            AudioMuxer.mux(video: self.url, audio: fadedURL) { outcome in
+              try? FileManager.default.removeItem(at: fadedURL)
+              completion(outcome)
+            }
+          }
+        }
       }
     }
   }
@@ -448,6 +465,52 @@ enum AudioMuxer {
       } catch {
         completion(.failure(error))
       }
+    }
+  }
+}
+
+/// Writes the first `length` of an audio file to a new AAC .m4a whose volume
+/// falls to silence over its last `fadeOut` seconds. Only the audio is
+/// re-encoded (AVAssetExportPresetAppleM4A with a volume ramp).
+enum AudioFader {
+  static func fade(
+    audio: URL, length: CMTime, fadeOut: Double,
+    completion: @escaping (Result<URL, Error>) -> Void
+  ) {
+    let asset = AVURLAsset(url: audio)
+    let composition = AVMutableComposition()
+    guard let track = asset.tracks(withMediaType: .audio).first,
+      let compTrack = composition.addMutableTrack(
+        withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+    else { return completion(.failure(EncoderError.writer("missing audio track"))) }
+    let duration = CMTimeMinimum(length, asset.duration)
+    do {
+      try compTrack.insertTimeRange(
+        CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
+    } catch {
+      return completion(.failure(error))
+    }
+    let fade = CMTime(seconds: min(fadeOut, duration.seconds), preferredTimescale: 600)
+    let params = AVMutableAudioMixInputParameters(track: compTrack)
+    params.setVolumeRamp(
+      fromStartVolume: 1, toEndVolume: 0,
+      timeRange: CMTimeRange(start: CMTimeSubtract(duration, fade), duration: fade))
+    let mix = AVMutableAudioMix()
+    mix.inputParameters = [params]
+    let out = FileManager.default.temporaryDirectory
+      .appendingPathComponent("flutter_frame_encoder_fade_\(UUID().uuidString).m4a")
+    guard let export = AVAssetExportSession(
+      asset: composition, presetName: AVAssetExportPresetAppleM4A)
+    else { return completion(.failure(EncoderError.writer("no audio export session"))) }
+    export.outputURL = out
+    export.outputFileType = .m4a
+    export.audioMix = mix
+    export.exportAsynchronously {
+      guard export.status == .completed else {
+        return completion(.failure(EncoderError.writer(
+          export.error?.localizedDescription ?? "audio fade failed")))
+      }
+      completion(.success(out))
     }
   }
 }

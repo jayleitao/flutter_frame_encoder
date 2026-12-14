@@ -116,7 +116,17 @@ class FrameEncoder {
 
   /// Closes the file and returns its path. When [audioPath] is given (AAC in
   /// .m4a or .mp4), its first [duration] is muxed in as the soundtrack.
-  Future<String> finish({String? audioPath}) async {
+  ///
+  /// With [audioFadeOut], the soundtrack's volume falls to silence over its
+  /// last [audioFadeOut] (the audio alone is re-encoded for that; the video
+  /// is never re-encoded). Ignored without [audioPath].
+  Future<String> finish({
+    String? audioPath,
+    Duration audioFadeOut = Duration.zero,
+  }) async {
+    if (audioFadeOut.isNegative) {
+      throw ArgumentError.value(audioFadeOut, 'audioFadeOut', 'is negative');
+    }
     _checkOpen();
     if (_frames == 0) {
       throw FrameEncoderException('empty', 'no frames were added');
@@ -125,6 +135,7 @@ class FrameEncoder {
     final path = await _invoke<String>('finish', {
       'id': _id,
       'audioPath': audioPath,
+      'audioFadeOutMs': audioFadeOut.inMilliseconds,
     });
     return path!;
   }
