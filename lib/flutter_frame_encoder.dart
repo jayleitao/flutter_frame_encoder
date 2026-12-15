@@ -119,10 +119,13 @@ class FrameEncoder {
   ///
   /// With [audioFadeOut], the soundtrack's volume falls to silence over its
   /// last [audioFadeOut] (the audio alone is re-encoded for that; the video
-  /// is never re-encoded). Ignored without [audioPath].
+  /// is never re-encoded). With [loopAudio], a soundtrack shorter than the
+  /// video starts again from the top until the video ends. Ignored without
+  /// [audioPath].
   Future<String> finish({
     String? audioPath,
     Duration audioFadeOut = Duration.zero,
+    bool loopAudio = false,
   }) async {
     if (audioFadeOut.isNegative) {
       throw ArgumentError.value(audioFadeOut, 'audioFadeOut', 'is negative');
@@ -136,6 +139,7 @@ class FrameEncoder {
       'id': _id,
       'audioPath': audioPath,
       'audioFadeOutMs': audioFadeOut.inMilliseconds,
+      'loopAudio': loopAudio,
     });
     return path!;
   }

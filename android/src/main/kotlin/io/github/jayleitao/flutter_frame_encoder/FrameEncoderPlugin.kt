@@ -96,7 +96,8 @@ class FrameEncoderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
           ?: return result.error("args", "unknown session", null)
         val audio = call.argument<String>("audioPath")
         val fadeMs = call.argument<Int>("audioFadeOutMs") ?: 0
-        run(session, result, "finish") { session.encoder.finish(audio, fadeMs * 1000L) }
+        val loop = call.argument<Boolean>("loopAudio") ?: false
+        run(session, result, "finish") { session.encoder.finish(audio, fadeMs * 1000L, loop) }
         session.executor.shutdown()
       }
       "cancel" -> {
