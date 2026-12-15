@@ -60,7 +60,10 @@ public class FrameEncoderPlugin: NSObject, FlutterPlugin {
       remove(id)
       let audio = (args["audioPath"] as? String).map { URL(fileURLWithPath: $0) }
       let fadeMs = args["audioFadeOutMs"] as? Int ?? 0
-      session.finish(audioURL: audio, audioFadeOut: Double(fadeMs) / 1000) { outcome in
+      let loop = args["loopAudio"] as? Bool ?? false
+      session.finish(
+        audioURL: audio, audioFadeOut: Double(fadeMs) / 1000, loopAudio: loop
+      ) { outcome in
         DispatchQueue.main.async {
           switch outcome {
           case .success(let url): result(url.path)
@@ -268,7 +271,7 @@ final class EncoderSession {
   }
 
   func finish(
-    audioURL: URL?, audioFadeOut: Double = 0,
+    audioURL: URL?, audioFadeOut: Double = 0, loopAudio: Bool = false,
     completion: @escaping (Result<URL, Error>) -> Void
   ) {
     queue.async {
@@ -282,10 +285,13 @@ final class EncoderSession {
         }
         guard let audioURL = audioURL else { return completion(.success(self.url)) }
         guard audioFadeOut > 0 else {
-          return AudioMuxer.mux(video: self.url, audio: audioURL, completion: completion)
+          return AudioMuxer.mux(
+            video: self.url, audio: audioURL, loop: loopAudio, completion: completion)
         }
         let length = CMTime(value: self.frameIndex, timescale: self.fps)
-        AudioFader.fade(audio: audioURL, length: length, fadeOut: audioFadeOut) { faded in
+        AudioFader.fade(
+          audio: audioURL, length: length, fadeOut: audioFadeOut, loop: loopAudio
+        ) { faded in
           switch faded {
           case .failure(let error): completion(.failure(error))
           case .success(let fadedURL):
@@ -426,7 +432,10 @@ final class FrameReaderSession {
 /// Adds an audio track to a finished video, trimmed to the video's length,
 /// without re-encoding either track.
 enum AudioMuxer {
-  static func mux(video: URL, audio: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+  static func mux(
+    video: URL, audio: URL, loop: Bool = false,
+    completion: @escaping (Result<URL, Error>) -> Void
+  ) {
     let videoAsset = AVURLAsset(url: video)
     let audioAsset = AVURLAsset(url: audio)
     let composition = AVMutableComposition()
@@ -441,9 +450,8 @@ enum AudioMuxer {
       let length = videoAsset.duration
       try compVideo.insertTimeRange(
         CMTimeRange(start: .zero, duration: length), of: videoTrack, at: .zero)
-      let audioLength = CMTimeMinimum(length, audioAsset.duration)
-      try compAudio.insertTimeRange(
-        CMTimeRange(start: .zero, duration: audioLength), of: audioTrack, at: .zero)
+      try AudioLoop.insert(
+        audioTrack, duration: audioAsset.duration, into: compAudio, length: length, loop: loop)
     } catch {
       return completion(.failure(error))
     }
@@ -469,12 +477,29 @@ enum AudioMuxer {
   }
 }
 
+/// Puts an audio track into a composition track: its first `length`, or,
+/// with `loop`, the track again and again until `length` is filled.
+enum AudioLoop {
+  static func insert(
+    _ track: AVAssetTrack, duration: CMTime, into comp: AVMutableCompositionTrack,
+    length: CMTime, loop: Bool
+  ) throws {
+    var at = CMTime.zero
+    repeat {
+      let piece = CMTimeMinimum(duration, CMTimeSubtract(length, at))
+      guard piece > .zero else { break }
+      try comp.insertTimeRange(CMTimeRange(start: .zero, duration: piece), of: track, at: at)
+      at = CMTimeAdd(at, piece)
+    } while loop && at < length
+  }
+}
+
 /// Writes the first `length` of an audio file to a new AAC .m4a whose volume
 /// falls to silence over its last `fadeOut` seconds. Only the audio is
 /// re-encoded (AVAssetExportPresetAppleM4A with a volume ramp).
 enum AudioFader {
   static func fade(
-    audio: URL, length: CMTime, fadeOut: Double,
+    audio: URL, length: CMTime, fadeOut: Double, loop: Bool = false,
     completion: @escaping (Result<URL, Error>) -> Void
   ) {
     let asset = AVURLAsset(url: audio)
@@ -483,10 +508,10 @@ enum AudioFader {
       let compTrack = composition.addMutableTrack(
         withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
     else { return completion(.failure(EncoderError.writer("missing audio track"))) }
-    let duration = CMTimeMinimum(length, asset.duration)
+    let duration = loop ? length : CMTimeMinimum(length, asset.duration)
     do {
-      try compTrack.insertTimeRange(
-        CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
+      try AudioLoop.insert(
+        track, duration: asset.duration, into: compTrack, length: length, loop: loop)
     } catch {
       return completion(.failure(error))
     }

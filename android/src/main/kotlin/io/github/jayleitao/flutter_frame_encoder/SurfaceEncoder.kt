@@ -68,19 +68,19 @@ class SurfaceEncoder(
   }
 
   /** Returns the output path. */
-  fun finish(audioPath: String?, audioFadeOutUs: Long = 0): String {
+  fun finish(audioPath: String?, audioFadeOutUs: Long = 0, loopAudio: Boolean = false): String {
     codec.signalEndOfInputStream()
     drain(endOfStream = true)
     release()
     if (audioPath == null) return outputPath
     val durationUs = framesIn * 1_000_000L / fps
     if (audioFadeOutUs <= 0) {
-      AudioMuxer.mux(outputPath, audioPath, durationUs)
+      AudioMuxer.mux(outputPath, audioPath, durationUs, loopAudio)
       return outputPath
     }
     val faded = File("$outputPath.fade.m4a")
     try {
-      AudioFader.fade(audioPath, faded.path, durationUs, audioFadeOutUs)
+      AudioFader.fade(audioPath, faded.path, durationUs, audioFadeOutUs, loopAudio)
       AudioMuxer.mux(outputPath, faded.path, durationUs)
     } finally {
       faded.delete()
@@ -149,7 +149,7 @@ class SurfaceEncoder(
 
 /** Adds an audio track to a finished MP4, trimmed to the video length, without re-encoding. */
 internal object AudioMuxer {
-  fun mux(videoPath: String, audioPath: String, durationUs: Long) {
+  fun mux(videoPath: String, audioPath: String, durationUs: Long, loop: Boolean = false) {
     val temp = File("$videoPath.tmp.mp4")
     val muxer = MediaMuxer(temp.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     val video = MediaExtractor().apply { setDataSource(videoPath) }
@@ -164,7 +164,7 @@ internal object AudioMuxer {
       muxer.start()
       val buffer = ByteBuffer.allocate(4 * 1024 * 1024)
       copy(video, muxer, vTrack, buffer, Long.MAX_VALUE)
-      copy(audio, muxer, aTrack, buffer, durationUs)
+      copy(audio, muxer, aTrack, buffer, durationUs, loop)
       muxer.stop()
     } finally {
       muxer.release()
@@ -185,17 +185,33 @@ internal object AudioMuxer {
     track: Int,
     buffer: ByteBuffer,
     untilUs: Long,
+    loop: Boolean = false,
   ) {
     val info = MediaCodec.BufferInfo()
+    // With [loop], the samples start again from the top (shifted by how far
+    // the last pass reached) until [untilUs].
+    var offsetUs = 0L
+    var endUs = 0L
     while (true) {
       buffer.clear()
       val size = extractor.readSampleData(buffer, 0)
-      if (size < 0 || extractor.sampleTime >= untilUs) return
-      info.set(0, size, extractor.sampleTime, extractor.sampleFlags)
+      if (size < 0) {
+        if (!loop || endUs <= offsetUs || endUs >= untilUs) return
+        offsetUs = endUs
+        extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        continue
+      }
+      val time = extractor.sampleTime + offsetUs
+      if (time >= untilUs) return
+      info.set(0, size, time, extractor.sampleFlags)
       muxer.writeSampleData(track, buffer, info)
+      endUs = maxOf(endUs, time + FRAME_US)
       extractor.advance()
     }
   }
+
+  /** About one AAC frame (1024 samples at 44.1 kHz): the gap between passes. */
+  private const val FRAME_US = 23_220L
 }
 
 /**
@@ -206,7 +222,13 @@ internal object AudioMuxer {
 internal object AudioFader {
   private const val TIMEOUT_US = 10_000L
 
-  fun fade(inputPath: String, outputPath: String, durationUs: Long, fadeUs: Long) {
+  fun fade(
+    inputPath: String,
+    outputPath: String,
+    durationUs: Long,
+    fadeUs: Long,
+    loop: Boolean = false,
+  ) {
     val extractor = MediaExtractor().apply { setDataSource(inputPath) }
     var decoder: MediaCodec? = null
     var encoder: MediaCodec? = null
@@ -246,19 +268,29 @@ internal object AudioFader {
       var decoderDone = false
       var encoderEosSent = false
       var encoderDone = false
+      // With [loop], the input starts again from the top, shifted by how far
+      // the last pass reached, until [durationUs].
+      var offsetUs = 0L
+      var endUs = 0L
 
       while (!encoderDone) {
         if (!inputDone) {
           val i = decoder.dequeueInputBuffer(TIMEOUT_US)
           if (i >= 0) {
             val buffer = decoder.getInputBuffer(i)!!
-            val size = extractor.readSampleData(buffer, 0)
-            val time = extractor.sampleTime
+            var size = extractor.readSampleData(buffer, 0)
+            if (size < 0 && loop && endUs > offsetUs && endUs < durationUs) {
+              offsetUs = endUs
+              extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+              size = extractor.readSampleData(buffer, 0)
+            }
+            val time = extractor.sampleTime + offsetUs
             if (size < 0 || time >= durationUs) {
               decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
               inputDone = true
             } else {
               decoder.queueInputBuffer(i, 0, size, time, 0)
+              endUs = maxOf(endUs, time + 23_220L)
               extractor.advance()
             }
           }
